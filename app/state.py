@@ -17,6 +17,8 @@ import threading
 from dataclasses import dataclass, field
 from typing import Literal, Optional
 
+from .addresses import AddressManager, AddressApplication
+
 LinkName = Literal["old", "new"]
 LINK_NAMES: tuple[LinkName, ...] = ("old", "new")
 
@@ -142,12 +144,13 @@ class SourceRoute:
 
 @dataclass
 class DrillState:
-    """演练全局状态：虚拟时钟 + 两条上联 + 切换标志。"""
+    """演练全局状态：虚拟时钟 + 两条上联 + 切换标志 + 静态地址申请。"""
 
     now: float = 0.0
     switched: bool = False
     initialized: bool = False
     links: dict[LinkName, Link] = field(default_factory=dict)
+    addresses: AddressManager = field(default_factory=AddressManager)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     # ---- 内部工具 -----------------------------------------------------
@@ -181,6 +184,8 @@ class DrillState:
         if old_net == new_net:
             raise DrillError("duplicate_prefix", "两条上联的 /64 前缀不能相同")
         with self._lock:
+            # 重新录入上联即重置演练：清空原有地址申请
+            self.addresses.reset()
             self.now = 0.0
             self.switched = False
             self.initialized = True
@@ -203,6 +208,7 @@ class DrillState:
 
     def reset(self) -> None:
         with self._lock:
+            self.addresses.reset()
             self.now = 0.0
             self.switched = False
             self.initialized = False
@@ -216,6 +222,8 @@ class DrillState:
         with self._lock:
             self._require_initialized()
             self.now += seconds
+            # 时间跨越可能同时跨过启用与前缀失效，统一惰性对账
+            self.addresses.reconcile(self)
             return self.now
 
     # ---- 续租 ----------------------------------------------------------
@@ -360,6 +368,26 @@ class DrillState:
                 reason=None,
                 detail=f"经 {name} 上联 {link.prefix} 转发",
             )
+
+    # ---- 静态地址申请与撞址探测 ----------------------------------------
+
+    def submit_address(self, host: str, address: str) -> AddressApplication:
+        """提交静态 IPv6 地址申请，返回申请记录（含申请编号与当前状态）。"""
+        with self._lock:
+            self._require_initialized()
+            return self.addresses.submit(self, host=host, address=address)
+
+    def get_application(self, application_id: int) -> Optional[AddressApplication]:
+        """按申请编号查询；查询时先对账，查不到返回 None。"""
+        with self._lock:
+            self._require_initialized()
+            return self.addresses.get(self, application_id)
+
+    def list_applications(self, host: Optional[str] = None) -> list[AddressApplication]:
+        """列出全部申请（可按主机过滤）。"""
+        with self._lock:
+            self._require_initialized()
+            return self.addresses.list(self, host)
 
 
 # 进程内单例（演练为单实例内存态；uvicorn 单 worker 部署）

@@ -6,9 +6,9 @@
 
 from __future__ import annotations
 
-from typing import Literal, Optional
+from typing import Optional
 
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
@@ -16,11 +16,14 @@ from .state import DrillError, LinkName, state
 
 app = FastAPI(
     title="园区 IPv6 双上联切换演练（单网段）",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "录入旧线/新线两条上联的 /64 前缀、租约截止与链路状态，"
         "从旧线正常通告开始；支持推进虚拟时间、续租、改链路状态、执行切换，"
         "并查询当前 RA 通告前缀/寿命与指定源地址的出口选路。"
+        "另支持静态 IPv6 地址申请：地址须属于仍在通告的前缀，"
+        "经 2 个虚拟秒撞址探测（同址探测重叠即双判冲突）、无冲突且前缀未到期才启用，"
+        "启用地址随前缀到期失效，可按申请编号查询，快进跨越启用/失效也能还原各自时刻。"
     ),
 )
 
@@ -42,6 +45,20 @@ class RenewRequest(BaseModel):
 
 class LinkStateRequest(BaseModel):
     online: bool = Field(..., description="true=在线，false=离线")
+
+
+class AddressRequest(BaseModel):
+    host: str = Field(
+        ...,
+        min_length=1,
+        description="提交申请的主机标识，例如 host-a",
+        examples=["host-a"],
+    )
+    address: str = Field(
+        ...,
+        description="待启用的静态 IPv6 地址，必须属于仍在通告的 /64 前缀",
+        examples=["2001:db8:1::1234"],
+    )
 
 
 @app.exception_handler(DrillError)
@@ -120,7 +137,41 @@ def status(
     return payload
 
 
-@app.post("/reset", tags=["初始化"], summary="清空演练状态")
+@app.post(
+    "/addresses",
+    tags=["静态地址申请"],
+    summary="提交静态 IPv6 地址申请（2 虚拟秒撞址探测，无冲突且前缀有效才启用）",
+)
+def submit_address(req: AddressRequest) -> dict:
+    app_record = state.submit_address(host=req.host, address=req.address)
+    return {"now": state.now, "application": app_record.to_dict()}
+
+
+@app.get(
+    "/addresses",
+    tags=["静态地址申请"],
+    summary="查询地址申请列表（可按主机过滤；查询即对账，反映快进后的最新状态）",
+)
+def list_addresses(
+    host: Optional[str] = Query(default=None, description="可选：仅返回该主机的申请"),
+) -> dict:
+    apps = state.list_applications(host=host)
+    return {"now": state.now, "applications": [a.to_dict() for a in apps]}
+
+
+@app.get(
+    "/addresses/{application_id}",
+    tags=["静态地址申请"],
+    summary="按申请编号查询结果",
+)
+def get_address(application_id: int) -> dict:
+    app_record = state.get_application(application_id)
+    if app_record is None:
+        raise HTTPException(status_code=404, detail="申请编号不存在")
+    return {"now": state.now, "application": app_record.to_dict()}
+
+
+@app.post("/reset", tags=["初始化"], summary="清空演练状态（含全部地址申请）")
 def reset() -> dict:
     state.reset()
     return {"reset": True, "initialized": False, "now": 0, "switched": False}
